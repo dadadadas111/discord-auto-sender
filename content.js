@@ -1,28 +1,16 @@
 // content.js - Discord Auto Sender content script
 // Handles typing into Discord's Slate editor and sending messages
 
-// Module-level state
-var running = false;
-var stopRequested = false;
-
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
-  if (message.type === 'start') {
-    if (running) {
-      sendResponse({ ok: false, error: 'Đang chạy rồi' });
-      return false;
-    }
-    running = true;
-    stopRequested = false;
-    // Fire and forget — runJob handles its own reporting
-    runJob(message.config);
-    sendResponse({ ok: true });
-    return false;
-  }
-
-  if (message.type === 'stop') {
-    stopRequested = true;
-    sendResponse({ ok: true });
-    return false;
+  if (message.type === 'sendLine') {
+    sendLine(message.text, message.config)
+      .then(function () {
+        sendResponse({ ok: true });
+      })
+      .catch(function (e) {
+        sendResponse({ ok: false, error: e.message });
+      });
+    return true;
   }
 
   if (message.type === 'listEditors') {
@@ -123,8 +111,8 @@ function findEditor(config) {
   return null;
 }
 
-// Send a single line into Discord's editor and press Enter
-// Resolves only after Enter has been dispatched, so progress counts match real sends
+// Type the text and send it. Enter is dispatched right after inserting; if
+// Discord hasn't sent (text still present 250ms later), click the Send button.
 function sendLine(text, config) {
   return new Promise(function (resolve, reject) {
     var editor = findEditor(config);
@@ -133,120 +121,38 @@ function sendLine(text, config) {
       return;
     }
 
-    // Focus the editor
     editor.focus();
-
-    // Select all existing content and replace with our text
     document.execCommand('selectAll');
     document.execCommand('insertText', false, text);
 
-    // Wait a tiny bit for Discord to process the input
-    // Then simulate pressing Enter to send
+    var enterEvent = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      code: 'Enter',
+      keyCode: 13,
+      which: 13,
+      bubbles: true,
+      cancelable: true
+    });
+    editor.dispatchEvent(enterEvent);
+
     setTimeout(function () {
-      var enterEventDown = new KeyboardEvent('keydown', {
-        key: 'Enter',
-        code: 'Enter',
-        keyCode: 13,
-        which: 13,
-        bubbles: true
-      });
-      var enterEventUp = new KeyboardEvent('keyup', {
-        key: 'Enter',
-        code: 'Enter',
-        keyCode: 13,
-        which: 13,
-        bubbles: true
-      });
-      editor.dispatchEvent(enterEventDown);
-      editor.dispatchEvent(enterEventUp);
+      if (editor.textContent.trim().length > 0) {
+        var sendBtn = findSendButton(editor);
+        if (sendBtn) sendBtn.click();
+      }
       resolve();
-    }, 30);
+    }, 250);
   });
 }
 
-// Sleep helper
-function sleep(ms) {
-  return new Promise(function (resolve) {
-    setTimeout(resolve, ms);
-  });
-}
-
-// Main job loop
-async function runJob(config) {
-  var lines = config.lines;
-  var loopCount = config.loopCount;
-  var intervalMs = config.intervalMs;
-  var jitter = config.jitter;
-
-  var total = lines.length * loopCount;
-  var sent = 0;
-
-  for (var i = 1; i <= loopCount; i++) {
-    if (stopRequested) {
-      finish('stopped', sent);
-      return;
-    }
-
-    for (var j = 0; j < lines.length; j++) {
-      if (stopRequested) {
-        finish('stopped', sent);
-        return;
-      }
-
-      var line = lines[j];
-      // Replace {n} with current loop iteration
-      var text = line.replace(/\{n\}/g, String(i));
-
-      try {
-        await sendLine(text, config);
-        sent++;
-
-        // Report progress back to background
-        chrome.runtime.sendMessage({
-          type: 'progress',
-          sent: sent,
-          total: total
-        });
-      } catch (e) {
-        if (e.message === 'no-editor') {
-          chrome.runtime.sendMessage({
-            type: 'error',
-            error: 'Không tìm thấy ô nhập tin nhắn Discord. Hãy mở kênh chat hoặc tải lại trang.'
-          });
-          running = false;
-          return;
-        }
-        // Other errors — still count as sent attempt, continue
-        sent++;
-        chrome.runtime.sendMessage({
-          type: 'progress',
-          sent: sent,
-          total: total
-        });
-      }
-
-      // Don't sleep after the very last command
-      var isLast = (i === loopCount && j === lines.length - 1);
-      if (!isLast) {
-        // Calculate effective interval with optional jitter
-        var effective = intervalMs;
-        if (jitter) {
-          effective = Math.round(intervalMs * (0.8 + Math.random() * 0.4));
-        }
-        await sleep(effective);
-      }
-    }
+function findSendButton(editor) {
+  var container = editor.closest('[class*="channelTextArea"], main form, form') || document;
+  var byLabel = container.querySelector('button[aria-label="Send"], button[aria-label="Gửi"]');
+  if (byLabel && !byLabel.disabled) return byLabel;
+  var row = container.querySelector('[class*="buttons"]');
+  if (row) {
+    var btns = row.querySelectorAll('button:not([disabled])');
+    if (btns.length) return btns[btns.length - 1];
   }
-
-  finish('done', sent);
-}
-
-// Finish the job and report
-function finish(reason, sent) {
-  running = false;
-  chrome.runtime.sendMessage({
-    type: 'finished',
-    reason: reason,
-    sent: sent
-  });
+  return null;
 }

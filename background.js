@@ -1,38 +1,32 @@
 // background.js - Discord Auto Sender service worker
-// Relays messages between popup and content script, manages badge & notifications
+// Owns the job loop (SW timers are not throttled for hidden tabs), relays
+// messages between popup and content script, manages badge & notifications
 
-let runningTabId = null;
+let job = null;
 
-// Handle messages from popup
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (message.type === 'start') {
     handleStart(message.config)
-      .then(function (result) {
-        sendResponse(result);
-      })
+      .then(sendResponse)
       .catch(function (err) {
         sendResponse({ ok: false, error: err.message });
       });
-    // Return true to keep sendResponse alive for async
     return true;
   }
 
   if (message.type === 'stop') {
-    handleStop()
-      .then(function (result) {
-        sendResponse(result);
-      })
-      .catch(function (err) {
-        sendResponse({ ok: false, error: err.message });
-      });
-    return true;
+    if (!job) {
+      sendResponse({ ok: false, error: 'Không có job nào đang chạy.' });
+      return false;
+    }
+    job.stopped = true;
+    sendResponse({ ok: true });
+    return false;
   }
 
   if (message.type === 'listEditors') {
     handleListEditors()
-      .then(function (result) {
-        sendResponse(result);
-      })
+      .then(sendResponse)
       .catch(function (err) {
         sendResponse({ ok: false, error: err.message });
       });
@@ -51,63 +45,19 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     });
     return true;
   }
+});
 
-  // Content script forwards progress/finished messages here
-  if (message.type === 'progress') {
-    // Update badge
-    chrome.action.setBadgeText({ text: String(message.sent) });
-    chrome.action.setBadgeBackgroundColor({ color: '#5865F2' });
-    // Forward to popup
-    chrome.runtime.sendMessage({
-      type: 'progress',
-      sent: message.sent,
-      total: message.total
-    }).catch(function () {
-      // Popup might not be open — ignore
-    });
-    sendResponse({ ok: true });
-    return false;
-  }
-
-  if (message.type === 'finished') {
-    // Clear badge
-    chrome.action.setBadgeText({ text: '' });
-    // Forward to popup
-    chrome.runtime.sendMessage({
-      type: 'finished',
-      reason: message.reason,
-      sent: message.sent
-    }).catch(function () {
-      // Popup might not be open — ignore
-    });
-    // Show notification when done (not when stopped)
-    if (message.reason === 'done') {
-      chrome.notifications.create('job-done', {
-        type: 'basic',
-        iconUrl: 'icons/icon128.png',
-        title: 'Discord Auto Sender',
-        message: 'Đã gửi xong ' + message.sent + ' lệnh!'
-      });
-    }
-    runningTabId = null;
-    sendResponse({ ok: true });
-    return false;
-  }
-
-  if (message.type === 'error') {
-    // Forward error to popup
-    chrome.runtime.sendMessage({
-      type: 'error',
-      error: message.error
-    }).catch(function () {
-      // Popup might not be open — ignore
-    });
-    chrome.action.setBadgeText({ text: '' });
-    runningTabId = null;
-    sendResponse({ ok: true });
-    return false;
+chrome.alarms.onAlarm.addListener(function (alarm) {
+  if (alarm.name === 'job-keepalive' && job) {
+    chrome.storage.local.set({ keepalive: Date.now() });
   }
 });
+
+function sleep(ms) {
+  return new Promise(function (resolve) {
+    setTimeout(resolve, ms);
+  });
+}
 
 async function findDiscordTab() {
   let tabs;
@@ -132,46 +82,93 @@ async function handleStart(config) {
   if (typeof config.intervalMs !== 'number' || config.intervalMs < 500) {
     return { ok: false, error: 'Khoảng cách quá ngắn (tối thiểu 500ms).' };
   }
+  if (job) {
+    return { ok: false, error: 'Đang chạy rồi. Hãy dừng job hiện tại trước.' };
+  }
 
   const tab = await findDiscordTab();
   if (!tab) {
     return { ok: false, error: 'Không tìm thấy tab Discord. Hãy mở discord.com trước.' };
   }
 
-  runningTabId = tab.id;
+  const data = await chrome.storage.local.get(['targetEditor']);
+  const cfg = Object.assign({}, config, { targetEditor: data.targetEditor || null });
 
-  // Send 'start' to content script — catch if content script is not injected
-  try {
-    const data = await chrome.storage.local.get(['targetEditor']);
-    const cfg = Object.assign({}, config, { targetEditor: data.targetEditor || null });
-    const result = await chrome.tabs.sendMessage(tab.id, { type: 'start', config: cfg });
-    // Relay the content script's real response (it may reject e.g. a second start while already running)
-    if (result && result.ok === false) {
-      runningTabId = null;
-      return { ok: false, error: result.error || 'Không thể bắt đầu.' };
+  job = {
+    lines: config.lines,
+    intervalMs: config.intervalMs,
+    jitter: !!config.jitter,
+    sent: 0,
+    total: config.lines.length * config.loopCount,
+    tabId: tab.id,
+    config: cfg,
+    stopped: false
+  };
+
+  chrome.alarms.create('job-keepalive', { periodInMinutes: 0.5 });
+  runLoop();
+  return { ok: true };
+}
+
+// Pacing runs here so hidden-tab throttling cannot slow down the sends
+async function runLoop() {
+  while (job && !job.stopped && job.sent < job.total) {
+    var lineIdx = job.sent % job.lines.length;
+    var loopNum = Math.floor(job.sent / job.lines.length) + 1;
+    var text = job.lines[lineIdx].replace(/\{n\}/g, String(loopNum));
+
+    var result;
+    try {
+      result = await chrome.tabs.sendMessage(job.tabId, { type: 'sendLine', text: text, config: job.config });
+    } catch (e) {
+      finishJob('error', 'Tab Discord không phản hồi. Hãy tải lại trang rồi thử lại.');
+      return;
     }
-    return { ok: true };
-  } catch (e) {
-    runningTabId = null;
-    return {
-      ok: false,
-      error: 'Tab Discord chưa sẵn sàng, hãy tải lại trang rồi thử lại.'
-    };
+    if (!result || result.ok === false) {
+      finishJob('error', (result && result.error === 'no-editor')
+        ? 'Không tìm thấy ô nhập tin nhắn Discord. Hãy mở kênh chat hoặc tải lại trang.'
+        : ((result && result.error) || 'Lỗi khi gửi lệnh.'));
+      return;
+    }
+
+    job.sent++;
+    chrome.action.setBadgeText({ text: String(job.sent) });
+    chrome.action.setBadgeBackgroundColor({ color: '#5865F2' });
+    chrome.runtime.sendMessage({ type: 'progress', sent: job.sent, total: job.total }).catch(function () {});
+
+    if (job.sent >= job.total) break;
+    var effective = job.intervalMs;
+    if (job.jitter) effective = Math.round(job.intervalMs * (0.8 + Math.random() * 0.4));
+    await sleep(effective);
+  }
+
+  if (job && job.stopped) {
+    finishJob('stopped');
+  } else if (job) {
+    finishJob('done');
   }
 }
 
-// Forward stop to content script
-async function handleStop() {
-  if (runningTabId === null) {
-    return { ok: false, error: 'Không có job nào đang chạy.' };
+function finishJob(reason, errMsg) {
+  if (!job) return;
+  chrome.action.setBadgeText({ text: '' });
+  chrome.alarms.clear('job-keepalive');
+  var sent = job.sent;
+  job = null;
+
+  if (reason === 'error') {
+    chrome.runtime.sendMessage({ type: 'error', error: errMsg || 'Lỗi không xác định.' }).catch(function () {});
+    return;
   }
-  try {
-    await chrome.tabs.sendMessage(runningTabId, { type: 'stop' });
-    return { ok: true };
-  } catch (e) {
-    runningTabId = null;
-    return { ok: false, error: 'Không thể gửi lệnh dừng. Tab có thể đã đóng.' };
+  if (reason === 'done') {
+    chrome.notifications.create('job-done', {
+      type: 'basic',
+      iconUrl: 'icons/icon128.png',
+      title: 'Discord Auto Sender',
+      message: 'Đã gửi xong ' + sent + ' lệnh!'
+    });
   }
+  chrome.runtime.sendMessage({ type: 'finished', reason: reason, sent: sent }).catch(function () {});
 }
 
 async function handleListEditors() {
