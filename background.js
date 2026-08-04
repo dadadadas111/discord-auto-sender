@@ -46,6 +46,11 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     });
     return true;
   }
+
+  if (message.type === 'getStatus') {
+    sendResponse({ ok: true, running: !!job, sent: job ? job.sent : 0, total: job ? job.total : 0 });
+    return false;
+  }
 });
 
 chrome.alarms.onAlarm.addListener(function (alarm) {

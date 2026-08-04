@@ -138,9 +138,27 @@ function setStatus(text) {
   statusDiv.textContent = text;
 }
 
+// Sync buttons/status with the background on popup open, so a freshly opened
+// popup never shows a running job with a disabled Stop button.
+function syncJobStatus() {
+  chrome.runtime.sendMessage({ type: 'getStatus' }, function (response) {
+    if (chrome.runtime.lastError || !response || !response.ok) return;
+    if (response.running) {
+      startBtn.disabled = true;
+      stopBtn.disabled = false;
+      setStatus('Đang chạy: ' + response.sent + '/' + response.total);
+    } else {
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+    }
+  });
+}
+
 // Listen for progress/finished/error messages from background
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (message.type === 'progress') {
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
     setStatus('Đang chạy: ' + message.sent + '/' + message.total);
   } else if (message.type === 'finished') {
     startBtn.disabled = false;
@@ -234,3 +252,4 @@ jitter.addEventListener('change', saveState);
 scanBtn.addEventListener('click', onScan);
 restoreState();
 restoreTargetInfo();
+syncJobStatus();
