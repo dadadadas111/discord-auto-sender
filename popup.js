@@ -27,7 +27,11 @@ function restoreState() {
   chrome.storage.local.get(['cmdLines', 'loopCount', 'intervalMs', 'jitter'], function (data) {
     if (data.cmdLines !== undefined) cmdLines.value = data.cmdLines;
     if (data.loopCount !== undefined) loopCount.value = data.loopCount;
-    if (data.intervalMs !== undefined) intervalMs.value = data.intervalMs;
+    if (data.intervalMs !== undefined) {
+      // Migrate old ms-based values (>= 500) to seconds
+      var saved = parseFloat(data.intervalMs);
+      intervalMs.value = saved >= 500 ? Math.round(saved / 1000) : data.intervalMs;
+    }
     if (data.jitter !== undefined) jitter.checked = data.jitter;
   });
 }
@@ -57,11 +61,12 @@ function onStart() {
     return;
   }
 
-  const interval = parseInt(intervalMs.value, 10);
-  if (isNaN(interval) || interval < 500) {
-    alert('Khoảng cách tối thiểu là 500ms.');
+  const intervalSec = parseFloat(intervalMs.value);
+  if (isNaN(intervalSec) || intervalSec < 0.5) {
+    alert('Khoảng cách tối thiểu là 0.5 giây.');
     return;
   }
+  const interval = Math.round(intervalSec * 1000);
 
   const jitterEnabled = jitter.checked;
   totalCommands = lines.length * loops;
