@@ -1,13 +1,13 @@
 // background.js - Discord Auto Sender service worker
-// Owns a FIFO queue of sessions; a single worker runs one session at a time
-// so sessions never interleave in the same Discord chat box.
+// Sessions run in parallel, each with its own pacing; a shared send lock
+// serializes the actual typing so sessions never fight over the chat box.
 
-let queue = [];
-let current = null;
+let sessions = {};
+let lockChain = Promise.resolve();
 
 chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
-  if (message.type === 'enqueue') {
-    handleEnqueue(message.sessions)
+  if (message.type === 'startSession') {
+    startSession(message.session)
       .then(sendResponse)
       .catch(function (err) { sendResponse({ ok: false, error: err.message }); });
     return true;
@@ -19,11 +19,10 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   }
 
   if (message.type === 'stopAll') {
-    queue = [];
-    if (current) {
-      current.stopped = true;
-      current.resolveStop();
-    }
+    Object.keys(sessions).forEach(function (id) {
+      sessions[id].stopped = true;
+      if (sessions[id].resolveStop) sessions[id].resolveStop();
+    });
     sendResponse({ ok: true });
     return false;
   }
@@ -51,16 +50,18 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
   if (message.type === 'getStatus') {
     sendResponse({
       ok: true,
-      running: !!current,
-      current: current ? { id: current.id, name: current.name, sent: current.sent, total: current.total } : null,
-      queue: queue.map(function (s) { return { id: s.id, name: s.name, sent: s.sent, total: s.total }; })
+      running: Object.keys(sessions).length > 0,
+      sessions: Object.keys(sessions).map(function (id) {
+        const s = sessions[id];
+        return { id: s.id, name: s.name, sent: s.sent, total: s.total };
+      })
     });
     return false;
   }
 });
 
 chrome.alarms.onAlarm.addListener(function (alarm) {
-  if (alarm.name === 'job-keepalive' && (current || queue.length > 0)) {
+  if (alarm.name === 'job-keepalive' && Object.keys(sessions).length > 0) {
     chrome.storage.local.set({ keepalive: Date.now() });
   }
 });
@@ -82,9 +83,27 @@ async function findDiscordTab() {
   return tabs.find(function (t) { return t.active; }) || tabs[0];
 }
 
-async function handleEnqueue(sessions) {
-  if (!Array.isArray(sessions) || sessions.length === 0) {
-    return { ok: false, error: 'Không có session nào để chạy.' };
+// Promise-chain mutex: acquisitions are FIFO; every acquirer MUST call the
+// returned release() exactly once or the whole chain deadlocks.
+function acquireSendLock() {
+  const prev = lockChain;
+  let release;
+  lockChain = new Promise(function (resolve) { release = resolve; });
+  return prev.then(function () { return release; });
+}
+
+async function startSession(req) {
+  if (!req.lines || !Array.isArray(req.lines) || req.lines.length === 0) {
+    return { ok: false, error: 'Session "' + (req.name || '?') + '": không có lệnh.' };
+  }
+  if (typeof req.loopCount !== 'number' || req.loopCount < 1) {
+    return { ok: false, error: 'Số lần lặp không hợp lệ.' };
+  }
+  if (typeof req.intervalMs !== 'number' || req.intervalMs < 500) {
+    return { ok: false, error: 'Khoảng cách tối thiểu 0.5 giây.' };
+  }
+  if (sessions[req.id]) {
+    return { ok: false, error: 'Session đang hoạt động.' };
   }
   const tab = await findDiscordTab();
   if (!tab) {
@@ -92,108 +111,72 @@ async function handleEnqueue(sessions) {
   }
   const data = await chrome.storage.local.get(['targetEditor']);
 
-  const results = [];
-  sessions.forEach(function (req) {
-    if (!req.lines || !Array.isArray(req.lines) || req.lines.length === 0) {
-      results.push({ id: req.id, ok: false, error: 'Session "' + (req.name || '?') + '": không có lệnh.' });
-      return;
-    }
-    if (typeof req.loopCount !== 'number' || req.loopCount < 1) {
-      results.push({ id: req.id, ok: false, error: 'Số lần lặp không hợp lệ.' });
-      return;
-    }
-    if (typeof req.intervalMs !== 'number' || req.intervalMs < 500) {
-      results.push({ id: req.id, ok: false, error: 'Khoảng cách tối thiểu 0.5 giây.' });
-      return;
-    }
-    const active = (current && current.id === req.id) || queue.some(function (s) { return s.id === req.id; });
-    if (active) {
-      results.push({ id: req.id, ok: false, error: 'Session đã trong hàng đợi.' });
-      return;
-    }
-    queue.push({
-      id: req.id,
-      name: req.name || 'Session',
-      lines: req.lines,
-      intervalMs: req.intervalMs,
-      jitter: !!req.jitter,
-      sent: 0,
-      total: req.lines.length * req.loopCount,
-      tabId: tab.id,
-      config: Object.assign({}, req, { targetEditor: data.targetEditor || null }),
-      stopped: false
-    });
-    results.push({ id: req.id, ok: true });
-  });
-
-  if (queue.length > 0) {
-    chrome.alarms.create('job-keepalive', { periodInMinutes: 0.5 });
-  }
-  pump();
-  return { ok: true, results: results };
+  const s = {
+    id: req.id,
+    name: req.name || 'Session',
+    lines: req.lines,
+    intervalMs: req.intervalMs,
+    jitter: !!req.jitter,
+    sent: 0,
+    total: req.lines.length * req.loopCount,
+    tabId: tab.id,
+    config: Object.assign({}, req, { targetEditor: data.targetEditor || null }),
+    stopped: false
+  };
+  sessions[req.id] = s;
+  chrome.alarms.create('job-keepalive', { periodInMinutes: 0.5 });
+  updateBadge();
+  runSession(s);
+  return { ok: true };
 }
 
 function stopSessionById(id) {
-  if (current && current.id === id) {
-    current.stopped = true;
-    current.resolveStop();
-    return { ok: true };
+  const s = sessions[id];
+  if (!s) {
+    return { ok: false, error: 'Không tìm thấy session.' };
   }
-  const idx = queue.findIndex(function (s) { return s.id === id; });
-  if (idx >= 0) {
-    queue.splice(idx, 1);
-    return { ok: true, removed: true };
-  }
-  return { ok: false, error: 'Không tìm thấy session.' };
+  s.stopped = true;
+  if (s.resolveStop) s.resolveStop();
+  return { ok: true };
 }
 
-// Single worker: takes the next queued session only when nothing is running,
-// so two sessions can never send into the same chat box at once.
-function pump() {
-  if (current) return;
-  while (queue.length > 0) {
-    const s = queue.shift();
-    if (s.stopped) continue;
-    current = s;
-    runSession(s);
-    return;
-  }
-  chrome.alarms.clear('job-keepalive');
+function updateBadge() {
+  const count = Object.keys(sessions).length;
+  chrome.action.setBadgeText({ text: count > 0 ? String(count) : '' });
+  chrome.action.setBadgeBackgroundColor({ color: '#5865F2' });
 }
 
-// Pacing runs here so hidden-tab throttling cannot slow down the sends
+// Each session paces itself with its own interval; the shared lock makes every
+// send atomic, so two sessions can never type into the same box at the same
+// time. Stop takes effect after the current send (or lock wait) finishes.
 async function runSession(s) {
   var resolveStop;
   var stopPromise = new Promise(function (resolve) { resolveStop = resolve; });
   s.stopPromise = stopPromise;
   s.resolveStop = resolveStop;
-  s.stopped = false;
 
   while (!s.stopped && s.sent < s.total) {
     var lineIdx = s.sent % s.lines.length;
     var loopNum = Math.floor(s.sent / s.lines.length) + 1;
     var text = s.lines[lineIdx].replace(/\{n\}/g, String(loopNum));
 
-    // Race the send against the stop signal so Dừng takes effect immediately,
-    // even while a throttled content script is slow to respond.
-    var sendP = chrome.tabs.sendMessage(s.tabId, { type: 'sendLine', text: text, config: s.config })
-      .catch(function () { return 'SEND_FAILED'; });
-    var result = await Promise.race([
-      sendP,
-      s.stopPromise.then(function () { return 'STOPPED'; })
-    ]);
-    if (result === 'STOPPED') {
+    var release = await acquireSendLock();
+    if (s.stopped) {
+      release();
       finishSession(s, 'stopped');
       return;
     }
-    if (result === 'SEND_FAILED') {
-      if (s.stopped) {
-        finishSession(s, 'stopped');
-      } else {
-        finishSession(s, 'error', 'Tab Discord không phản hồi. Hãy tải lại trang rồi thử lại.');
-      }
+
+    var result;
+    try {
+      result = await chrome.tabs.sendMessage(s.tabId, { type: 'sendLine', text: text, config: s.config });
+    } catch (e) {
+      release();
+      finishSession(s, 'error', 'Tab Discord không phản hồi. Hãy tải lại trang rồi thử lại.');
       return;
     }
+    release();
+
     if (!result || result.ok === false) {
       finishSession(s, 'error', (result && result.error === 'no-editor')
         ? 'Không tìm thấy ô nhập tin nhắn Discord. Hãy mở kênh chat hoặc tải lại trang.'
@@ -202,8 +185,6 @@ async function runSession(s) {
     }
 
     s.sent++;
-    chrome.action.setBadgeText({ text: String(s.sent) });
-    chrome.action.setBadgeBackgroundColor({ color: '#5865F2' });
     chrome.runtime.sendMessage({ type: 'progress', sessionId: s.id, name: s.name, sent: s.sent, total: s.total }).catch(function () {});
 
     if (s.sent >= s.total) break;
@@ -220,9 +201,12 @@ async function runSession(s) {
 }
 
 function finishSession(s, reason, errMsg) {
-  if (current !== s) return;
-  current = null;
-  chrome.action.setBadgeText({ text: '' });
+  if (sessions[s.id] !== s) return;
+  delete sessions[s.id];
+  updateBadge();
+  if (Object.keys(sessions).length === 0) {
+    chrome.alarms.clear('job-keepalive');
+  }
   const sent = s.sent;
 
   if (reason === 'error') {
@@ -238,7 +222,6 @@ function finishSession(s, reason, errMsg) {
     }
     chrome.runtime.sendMessage({ type: 'finished', sessionId: s.id, name: s.name, reason: reason, sent: sent }).catch(function () {});
   }
-  pump();
 }
 
 async function handleListEditors() {

@@ -12,7 +12,6 @@ let sessions = [];
 
 const STATUS_TEXT = {
   ready: 'Sẵn sàng',
-  queued: 'Đang chờ…',
   running: 'Đang chạy',
   done: 'Hoàn thành',
   stopped: 'Đã dừng',
@@ -200,14 +199,6 @@ function setRowRunning(id, sent, total) {
   card._delBtn.disabled = true;
 }
 
-function setRowQueued(id) {
-  const card = cardFor(id);
-  if (!card) return;
-  card._status.textContent = STATUS_TEXT.queued;
-  card._startBtn.disabled = true;
-  card._delBtn.disabled = true;
-}
-
 function setRowIdle(id) {
   const card = cardFor(id);
   if (!card) return;
@@ -226,26 +217,21 @@ function startSession(cfg) {
     return;
   }
   chrome.runtime.sendMessage({
-    type: 'enqueue',
-    sessions: [{
+    type: 'startSession',
+    session: {
       id: cfg.id,
       name: cfg.name,
       lines: lines,
       loopCount: cfg.loopCount,
       intervalMs: Math.round(cfg.intervalSec * 1000),
       jitter: cfg.jitter
-    }]
+    }
   }, function (response) {
     if (chrome.runtime.lastError || !response || !response.ok) {
       setRowStatusText(cfg.id, STATUS_TEXT.error + ': ' + ((response && response.error) || 'không thể chạy'));
       return;
     }
-    const res = response.results && response.results[0];
-    if (res && !res.ok) {
-      setRowStatusText(cfg.id, STATUS_TEXT.error + ': ' + res.error);
-      return;
-    }
-    setRowQueued(cfg.id);
+    setRowRunning(cfg.id, 0, lines.length * cfg.loopCount);
   });
 }
 
@@ -255,25 +241,18 @@ function stopSession(id) {
       setRowStatusText(id, STATUS_TEXT.error + ': ' + ((response && response.error) || 'không thể dừng'));
       return;
     }
-    if (response.removed) {
-      setRowIdle(id);
-    } else {
-      setRowStatusText(id, 'Đang dừng…');
-    }
+    setRowStatusText(id, 'Đang dừng…');
   });
 }
 
-// Sync all rows with the background queue state (used on popup open and after
-// any session finishes, since the queue may advance to the next session).
+// Sync all rows with the background's active sessions (used on popup open and
+// after any session finishes, since parallel sessions keep running).
 function syncStatus() {
   chrome.runtime.sendMessage({ type: 'getStatus' }, function (response) {
     if (chrome.runtime.lastError || !response || !response.ok) return;
     sessions.forEach(function (cfg) { setRowIdle(cfg.id); });
-    if (response.current) {
-      setRowRunning(response.current.id, response.current.sent, response.current.total);
-    }
-    (response.queue || []).forEach(function (q) {
-      setRowQueued(q.id);
+    (response.sessions || []).forEach(function (s) {
+      setRowRunning(s.id, s.sent, s.total);
     });
   });
 }
