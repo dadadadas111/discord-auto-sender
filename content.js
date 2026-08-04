@@ -111,8 +111,40 @@ function findEditor(config) {
   return null;
 }
 
-// Type the text and send it. Enter is dispatched right after inserting; if
-// Discord hasn't sent (text still present 250ms later), click the Send button.
+// Insert text at the Slate MODEL level. execCommand only touches the DOM and
+// produces ghost text (placeholder stays, Enter won't send); slate-react
+// updates its model from a NATIVE beforeinput listener, which a dispatched
+// InputEvent reaches (verified pattern for Discord: insertFromPaste + input).
+function insertViaBeforeInput(editor, text) {
+  editor.dispatchEvent(new InputEvent('beforeinput', {
+    inputType: 'insertFromPaste',
+    data: text,
+    bubbles: true,
+    cancelable: true
+  }));
+  editor.dispatchEvent(new InputEvent('input', {
+    inputType: 'insertFromPaste',
+    data: text,
+    bubbles: true
+  }));
+}
+
+function clearEditorContent(editor) {
+  document.execCommand('selectAll');
+  document.execCommand('delete');
+}
+
+function placeCaretAtEnd(editor) {
+  var range = document.createRange();
+  range.selectNodeContents(editor);
+  range.collapse(false);
+  var sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+// Type the text into the Slate model, then send via Enter; if Discord ignores
+// Enter (text still present 250ms later), click the Send button.
 function sendLine(text, config) {
   return new Promise(function (resolve, reject) {
     var editor = findEditor(config);
@@ -122,37 +154,37 @@ function sendLine(text, config) {
     }
 
     editor.focus();
-    document.execCommand('selectAll');
-    document.execCommand('insertText', false, text);
-
-    var enterEvent = new KeyboardEvent('keydown', {
-      key: 'Enter',
-      code: 'Enter',
-      keyCode: 13,
-      which: 13,
-      bubbles: true,
-      cancelable: true
-    });
-    editor.dispatchEvent(enterEvent);
+    clearEditorContent(editor);
+    placeCaretAtEnd(editor);
+    insertViaBeforeInput(editor, text);
 
     setTimeout(function () {
-      if (editor.textContent.trim().length > 0) {
-        var sendBtn = findSendButton(editor);
-        if (sendBtn) sendBtn.click();
-      }
-      resolve();
-    }, 250);
+      var enterEvent = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        code: 'Enter',
+        keyCode: 13,
+        which: 13,
+        bubbles: true,
+        cancelable: true
+      });
+      editor.dispatchEvent(enterEvent);
+
+      setTimeout(function () {
+        if (editor.textContent.trim().length > 0) {
+          var sendBtn = findSendButton(editor);
+          if (sendBtn) sendBtn.click();
+        }
+        resolve();
+      }, 250);
+    }, 100);
   });
 }
 
+// Only the real Send button counts: aria-label Send/Gửi, inside the same
+// composer, enabled. Returns null when Send is disabled so we never click the
+// emoji/sticker picker buttons that live in the same action row.
 function findSendButton(editor) {
   var container = editor.closest('[class*="channelTextArea"], main form, form') || document;
-  var byLabel = container.querySelector('button[aria-label="Send"], button[aria-label="Gửi"]');
-  if (byLabel && !byLabel.disabled) return byLabel;
-  var row = container.querySelector('[class*="buttons"]');
-  if (row) {
-    var btns = row.querySelectorAll('button:not([disabled])');
-    if (btns.length) return btns[btns.length - 1];
-  }
-  return null;
+  var btn = container.querySelector('button[aria-label="Send"], button[aria-label="Gửi"]');
+  return (btn && !btn.disabled) ? btn : null;
 }
