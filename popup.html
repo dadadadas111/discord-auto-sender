@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Discord Auto Sender</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="container">
+    <h1 class="title">Gửi lệnh Discord tự động</h1>
+
+    <div class="form-group">
+      <label for="cmdLines">Lệnh (mỗi dòng một lệnh)</label>
+      <textarea id="cmdLines" rows="4" placeholder="!mine&#10;!dig&#10;!fish"></textarea>
+      <p class="hint">{n} trong lệnh sẽ được thay bằng số lần lặp hiện tại (bắt đầu từ 1)</p>
+    </div>
+
+    <div class="form-group">
+      <label for="loopCount">Số lần lặp</label>
+      <input type="number" id="loopCount" min="1" value="10">
+    </div>
+
+    <div class="form-group">
+      <label for="intervalMs">Khoảng cách giữa các lệnh (ms)</label>
+      <input type="number" id="intervalMs" min="500" value="2000">
+    </div>
+
+    <div class="form-group checkbox-group">
+      <label class="checkbox-label">
+        <input type="checkbox" id="jitter" checked>
+        <span>Random ±20% khoảng cách (tránh bị Discord rate-limit)</span>
+      </label>
+    </div>
+
+    <div class="button-row">
+      <button id="startBtn" class="btn btn-start">▶ Bắt đầu</button>
+      <button id="stopBtn" class="btn btn-stop" disabled>■ Dừng</button>
+    </div>
+
+    <div id="status" class="status">Sẵn sàng</div>
+
+    <div class="form-group">
+      <button id="scanBtn" class="btn btn-scan" type="button">🎯 Dò ô nhập tin trên Discord</button>
+      <div id="editorList" class="editor-list"></div>
+      <p id="targetInfo" class="hint"></p>
+    </div>
+
+    <p class="warning">Giữ tab Discord mở và ưu tiên tab đang active để trình duyệt không làm chậm timer. Dùng với rủi ro riêng — Discord có thể giới hạn tốc độ gửi.</p>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
