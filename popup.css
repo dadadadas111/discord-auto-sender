@@ -213,3 +213,80 @@ input[type="number"]:focus {
   color: #949ba4;
   word-break: break-all;
 }
+
+.btn-add {
+  width: 100%;
+  background: #23a55a;
+  color: #fff;
+  margin-bottom: 8px;
+}
+
+.session-card {
+  background: #2b2d31;
+  border: 1px solid #404249;
+  border-radius: 6px;
+  padding: 8px;
+  margin-bottom: 10px;
+}
+
+.session-head {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.session-name {
+  flex: 1;
+  min-width: 0;
+  background: #1e1f22;
+  border: 1px solid #404249;
+  color: #f2f3f5;
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-size: 13px;
+}
+
+.session-start { background: #23a55a; color: #fff; }
+.session-stop { background: #da373c; color: #fff; }
+.session-del { background: transparent; color: #949ba4; border: 1px solid #404249; }
+
+.session-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.session-lines {
+  background: #1e1f22;
+  border: 1px solid #404249;
+  color: #f2f3f5;
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-family: inherit;
+  resize: vertical;
+}
+
+.session-params {
+  font-size: 12px;
+  color: #b5bac1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.session-params input[type="number"] {
+  width: 64px;
+  background: #1e1f22;
+  border: 1px solid #404249;
+  color: #f2f3f5;
+  border-radius: 4px;
+  padding: 3px 6px;
+}
+
+.session-status {
+  font-size: 12px;
+  color: #b5bac1;
+  min-height: 16px;
+}
