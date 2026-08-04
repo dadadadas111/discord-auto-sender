@@ -20,6 +20,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
       return false;
     }
     job.stopped = true;
+    job.resolveStop();
     sendResponse({ ok: true });
     return false;
   }
@@ -94,6 +95,9 @@ async function handleStart(config) {
   const data = await chrome.storage.local.get(['targetEditor']);
   const cfg = Object.assign({}, config, { targetEditor: data.targetEditor || null });
 
+  var resolveStop;
+  var stopPromise = new Promise(function (resolve) { resolveStop = resolve; });
+
   job = {
     lines: config.lines,
     intervalMs: config.intervalMs,
@@ -102,7 +106,9 @@ async function handleStart(config) {
     total: config.lines.length * config.loopCount,
     tabId: tab.id,
     config: cfg,
-    stopped: false
+    stopped: false,
+    stopPromise: stopPromise,
+    resolveStop: resolveStop
   };
 
   chrome.alarms.create('job-keepalive', { periodInMinutes: 0.5 });
@@ -117,11 +123,24 @@ async function runLoop() {
     var loopNum = Math.floor(job.sent / job.lines.length) + 1;
     var text = job.lines[lineIdx].replace(/\{n\}/g, String(loopNum));
 
-    var result;
-    try {
-      result = await chrome.tabs.sendMessage(job.tabId, { type: 'sendLine', text: text, config: job.config });
-    } catch (e) {
-      finishJob('error', 'Tab Discord không phản hồi. Hãy tải lại trang rồi thử lại.');
+    // Race the send against the stop signal so Dừng takes effect immediately,
+    // even while a throttled content script is slow to respond.
+    var sendP = chrome.tabs.sendMessage(job.tabId, { type: 'sendLine', text: text, config: job.config })
+      .catch(function () { return 'SEND_FAILED'; });
+    var result = await Promise.race([
+      sendP,
+      job.stopPromise.then(function () { return 'STOPPED'; })
+    ]);
+    if (result === 'STOPPED') {
+      finishJob('stopped');
+      return;
+    }
+    if (result === 'SEND_FAILED') {
+      if (job.stopped) {
+        finishJob('stopped');
+      } else {
+        finishJob('error', 'Tab Discord không phản hồi. Hãy tải lại trang rồi thử lại.');
+      }
       return;
     }
     if (!result || result.ok === false) {
@@ -139,7 +158,7 @@ async function runLoop() {
     if (job.sent >= job.total) break;
     var effective = job.intervalMs;
     if (job.jitter) effective = Math.round(job.intervalMs * (0.8 + Math.random() * 0.4));
-    await sleep(effective);
+    await Promise.race([sleep(effective), job.stopPromise]);
   }
 
   if (job && job.stopped) {

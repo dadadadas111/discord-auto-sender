@@ -107,16 +107,28 @@ function onStart() {
 // Stop the running job
 function onStop() {
   try {
-    chrome.runtime.sendMessage({ type: 'stop' }, function () {
+    chrome.runtime.sendMessage({ type: 'stop' }, function (response) {
       if (chrome.runtime.lastError) {
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
         setStatus('Lỗi: ' + chrome.runtime.lastError.message);
         return;
       }
-      startBtn.disabled = false;
+      if (!response || !response.ok) {
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
+        setStatus((response && response.error) || 'Lỗi khi dừng.');
+        return;
+      }
+      // Keep Start locked until the real 'finished' event arrives — the job
+      // may still be winding down, and starting early would hit "Đang chạy rồi".
+      startBtn.disabled = true;
       stopBtn.disabled = true;
-      setStatus('Đã yêu cầu dừng…');
+      setStatus('Đang dừng…');
     });
   } catch (e) {
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
     setStatus('Lỗi: ' + e.message);
   }
 }
