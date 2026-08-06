@@ -13,6 +13,7 @@ let sessions = [];
 const STATUS_TEXT = {
   ready: 'Sẵn sàng',
   running: 'Đang chạy',
+  paused: '⏸ Tạm dừng',
   done: 'Hoàn thành',
   stopped: 'Đã dừng',
   error: 'Lỗi'
@@ -72,8 +73,14 @@ function buildCard(cfg) {
   const startBtn = document.createElement('button');
   startBtn.className = 'btn session-start';
   startBtn.textContent = '▶';
-  startBtn.title = 'Chạy session này (thêm vào hàng đợi)';
-  startBtn.addEventListener('click', function () { startSession(cfg); });
+  startBtn.title = 'Chạy session này';
+  startBtn.addEventListener('click', function () {
+    if (card._paused) {
+      resumeSession(cfg.id);
+    } else {
+      startSession(cfg);
+    }
+  });
 
   const stopBtn = document.createElement('button');
   stopBtn.className = 'btn session-stop';
@@ -193,8 +200,21 @@ function setRowStatusText(id, text) {
 function setRowRunning(id, sent, total) {
   const card = cardFor(id);
   if (!card) return;
+  card._paused = false;
+  card._startBtn.textContent = '▶';
   card._status.textContent = STATUS_TEXT.running + ': ' + sent + '/' + total;
   card._startBtn.disabled = true;
+  card._stopBtn.disabled = false;
+  card._delBtn.disabled = true;
+}
+
+function setRowPaused(id, sent, total) {
+  const card = cardFor(id);
+  if (!card) return;
+  card._paused = true;
+  card._status.textContent = STATUS_TEXT.paused + ' (captcha) — ' + sent + '/' + total;
+  card._startBtn.textContent = '▶ Tiếp tục';
+  card._startBtn.disabled = false;
   card._stopBtn.disabled = false;
   card._delBtn.disabled = true;
 }
@@ -202,6 +222,8 @@ function setRowRunning(id, sent, total) {
 function setRowIdle(id) {
   const card = cardFor(id);
   if (!card) return;
+  card._paused = false;
+  card._startBtn.textContent = '▶';
   card._status.textContent = STATUS_TEXT.ready;
   card._startBtn.disabled = false;
   card._stopBtn.disabled = true;
@@ -245,6 +267,16 @@ function stopSession(id) {
   });
 }
 
+function resumeSession(id) {
+  chrome.runtime.sendMessage({ type: 'resumeSession', id: id }, function (response) {
+    if (chrome.runtime.lastError || !response || !response.ok) {
+      setRowStatusText(id, STATUS_TEXT.error + ': ' + ((response && response.error) || 'không thể tiếp tục'));
+      return;
+    }
+    syncStatus();
+  });
+}
+
 // Sync all rows with the background's active sessions (used on popup open and
 // after any session finishes, since parallel sessions keep running).
 function syncStatus() {
@@ -252,18 +284,26 @@ function syncStatus() {
     if (chrome.runtime.lastError || !response || !response.ok) return;
     sessions.forEach(function (cfg) { setRowIdle(cfg.id); });
     (response.sessions || []).forEach(function (s) {
-      setRowRunning(s.id, s.sent, s.total);
+      if (s.paused) {
+        setRowPaused(s.id, s.sent, s.total);
+      } else {
+        setRowRunning(s.id, s.sent, s.total);
+      }
     });
   });
 }
 
-// Listen for progress/finished messages from background
+// Listen for progress/finished/paused messages from background
 chrome.runtime.onMessage.addListener(function (message) {
   if (message.type === 'progress') {
     setRowRunning(message.sessionId, message.sent, message.total);
+  } else if (message.type === 'paused') {
+    syncStatus();
   } else if (message.type === 'finished') {
     const card = cardFor(message.sessionId);
     if (!card) return;
+    card._paused = false;
+    card._startBtn.textContent = '▶';
     card._startBtn.disabled = false;
     card._stopBtn.disabled = true;
     card._delBtn.disabled = false;

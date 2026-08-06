@@ -188,3 +188,30 @@ function findSendButton(editor) {
   var btn = container.querySelector('button[aria-label="Send"], button[aria-label="Gửi"]');
   return (btn && !btn.disabled) ? btn : null;
 }
+
+// Cloudflare/captcha watch: when a NEW Discord message mentions a challenge,
+// tell the background to pause all sessions until the user solves it.
+const CHALLENGE_KEYWORDS = ['cloudflare', 'turnstile', 'captcha', 'challenge', 'anti-bot', 'antibot'];
+
+function watchChallenges() {
+  const observer = new MutationObserver(function (mutations) {
+    for (var i = 0; i < mutations.length; i++) {
+      var added = mutations[i].addedNodes;
+      for (var j = 0; j < added.length; j++) {
+        var node = added[j];
+        if (node.nodeType !== 1 || !node.matches) continue;
+        if (!node.matches('li[id^="chat-messages-"], [data-list-item-id]')) continue;
+        var text = node.textContent.toLowerCase();
+        for (var k = 0; k < CHALLENGE_KEYWORDS.length; k++) {
+          if (text.indexOf(CHALLENGE_KEYWORDS[k]) !== -1) {
+            chrome.runtime.sendMessage({ type: 'challengeDetected' });
+            break;
+          }
+        }
+      }
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+}
+
+watchChallenges();

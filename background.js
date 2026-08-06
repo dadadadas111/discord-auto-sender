@@ -27,6 +27,17 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
     return false;
   }
 
+  if (message.type === 'resumeSession') {
+    sendResponse(resumeSessionById(message.id));
+    return false;
+  }
+
+  if (message.type === 'challengeDetected') {
+    pauseAllForChallenge();
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (message.type === 'listEditors') {
     handleListEditors()
       .then(sendResponse)
@@ -53,7 +64,7 @@ chrome.runtime.onMessage.addListener(function (message, sender, sendResponse) {
       running: Object.keys(sessions).length > 0,
       sessions: Object.keys(sessions).map(function (id) {
         const s = sessions[id];
-        return { id: s.id, name: s.name, sent: s.sent, total: s.total };
+        return { id: s.id, name: s.name, sent: s.sent, total: s.total, paused: !!s.paused };
       })
     });
     return false;
@@ -140,6 +151,44 @@ function stopSessionById(id) {
   return { ok: true };
 }
 
+// Pause every running session: progress is kept, sends stop after the current
+// one finishes, and the user resumes manually after solving the captcha.
+function pauseAllForChallenge() {
+  const active = Object.keys(sessions).filter(function (id) { return !sessions[id].stopped; });
+  if (active.length === 0) return;
+  if (active.every(function (id) { return sessions[id].paused; })) return;
+
+  active.forEach(function (id) {
+    const s = sessions[id];
+    s.paused = true;
+    s.resumePromise = new Promise(function (resolve) { s.resolveResume = resolve; });
+  });
+
+  chrome.action.setBadgeText({ text: '⚠' });
+  chrome.notifications.create('challenge', {
+    type: 'basic',
+    iconUrl: 'icons/icon128.png',
+    title: '⚠ Cloudflare challenge!',
+    message: 'Discord báo captcha/Cloudflare — đã tạm dừng ' + active.length + ' session. Vào Discord giải rồi bấm ▶ Tiếp tục.'
+  });
+  chrome.runtime.sendMessage({ type: 'paused', count: active.length }).catch(function () {});
+}
+
+function resumeSessionById(id) {
+  const s = sessions[id];
+  if (!s) return { ok: false, error: 'Không tìm thấy session.' };
+  if (!s.paused) return { ok: false, error: 'Session không ở trạng thái tạm dừng.' };
+  s.paused = false;
+  if (s.resolveResume) {
+    s.resolveResume();
+    s.resolveResume = null;
+  }
+  if (Object.keys(sessions).every(function (id2) { return !sessions[id2].paused; })) {
+    updateBadge();
+  }
+  return { ok: true };
+}
+
 function updateBadge() {
   const count = Object.keys(sessions).length;
   chrome.action.setBadgeText({ text: count > 0 ? String(count) : '' });
@@ -156,6 +205,15 @@ async function runSession(s) {
   s.resolveStop = resolveStop;
 
   while (!s.stopped && s.sent < s.total) {
+    if (s.paused) {
+      await Promise.race([s.resumePromise, s.stopPromise]);
+      if (s.stopped) {
+        finishSession(s, 'stopped');
+        return;
+      }
+      continue;
+    }
+
     var lineIdx = s.sent % s.lines.length;
     var loopNum = Math.floor(s.sent / s.lines.length) + 1;
     var text = s.lines[lineIdx].replace(/\{n\}/g, String(loopNum));
